@@ -3,6 +3,7 @@ const router = express.Router();
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
 const db = require('../db');
+const { JSDOM } = require('jsdom');
 
 // Authentication middleware
 const authenticateToken = (req, res, next) => {
@@ -207,5 +208,228 @@ function parseReference(reference) {
     verse: parseInt(match[3], 10)
   };
 }
+
+// =====================================================
+// NEW PUBLIC BIBLE API ENDPOINTS (GET)
+// =====================================================
+
+/**
+ * NIV Bible Verse Endpoint (Premium Translation)
+ * GET /api/bible/niv
+ *
+ * Query Parameters:
+ * - book (string) - Book name (e.g., "John", "Philippians", "1 John")
+ * - chapter (number) - Chapter number
+ * - verse (number) - Starting verse number
+ * - endVerse (optional number) - Ending verse for ranges (e.g., "Philippians 4:6-7")
+ *
+ * Response: { "text": "verse text..." }
+ */
+router.get('/niv', async (req, res) => {
+  const { book, chapter, verse, endVerse } = req.query;
+
+  // 1. VALIDATE INPUT
+  if (!book || !chapter || !verse) {
+    return res.status(400).json({
+      error: 'Missing required parameters: book, chapter, verse'
+    });
+  }
+
+  // Validate book name
+  if (typeof book !== 'string' || book.length > 30 || book.length === 0) {
+    return res.status(400).json({
+      error: 'Invalid book name'
+    });
+  }
+
+  // Validate chapter is a number
+  const chapterNum = parseInt(chapter);
+  if (isNaN(chapterNum) || chapterNum < 1 || chapterNum > 200) {
+    return res.status(400).json({
+      error: 'Chapter must be a number between 1 and 200'
+    });
+  }
+
+  // Validate verse is a number
+  const verseNum = parseInt(verse);
+  if (isNaN(verseNum) || verseNum < 1 || verseNum > 200) {
+    return res.status(400).json({
+      error: 'Verse must be a number between 1 and 200'
+    });
+  }
+
+  // Validate endVerse if provided
+  let endVerseNum = verseNum;
+  if (endVerse) {
+    endVerseNum = parseInt(endVerse);
+    if (isNaN(endVerseNum) || endVerseNum < verseNum || endVerseNum > 200) {
+      return res.status(400).json({
+        error: 'Invalid verse range'
+      });
+    }
+  }
+
+  try {
+    // 2. GET API KEY FROM ENVIRONMENT
+    const rapidApiKey = process.env.RAPIDAPI_KEY;
+    if (!rapidApiKey) {
+      console.error('RAPIDAPI_KEY not configured');
+      return res.status(500).json({ error: 'Server configuration error' });
+    }
+
+    // 3. FETCH VERSES FROM RAPIDAPI
+    let allVerses = [];
+
+    // Handle verse ranges (e.g., verses 6-7)
+    for (let v = verseNum; v <= endVerseNum; v++) {
+      const url = `https://niv-bible.p.rapidapi.com/row?Book=${encodeURIComponent(book)}&Chapter=${chapterNum}&Verse=${v}`;
+
+      const response = await fetch(url, {
+        headers: {
+          'x-rapidapi-key': rapidApiKey,
+          'x-rapidapi-host': 'niv-bible.p.rapidapi.com',
+          'Accept': 'application/json'
+        }
+      });
+
+      if (!response.ok) {
+        throw new Error(`RapidAPI returned ${response.status}`);
+      }
+
+      const data = await response.json();
+      const verseData = Array.isArray(data) ? data : [data];
+      allVerses.push(...verseData);
+    }
+
+    // 4. EXTRACT TEXT FROM NIV API STRUCTURE
+    // NIV API returns: { "Text": { "21888": "actual verse text" } }
+    const verseTexts = allVerses.map(verseData => {
+      if (verseData.Text && typeof verseData.Text === 'object') {
+        const textValues = Object.values(verseData.Text);
+        return textValues.length > 0 ? textValues[0] : '';
+      }
+      return verseData.verse || verseData.text || verseData.content || '';
+    }).filter(Boolean);
+
+    if (verseTexts.length === 0) {
+      return res.status(404).json({ error: 'Verse not found' });
+    }
+
+    // 5. COMBINE AND CLEAN TEXT
+    const combinedText = verseTexts.join(' ')
+      .replace(/[""]/g, '"')  // Normalize smart quotes
+      .replace(/['']/g, "'"); // Normalize smart apostrophes
+
+    // 6. RETURN PROCESSED TEXT
+    res.json({ text: combinedText });
+
+  } catch (error) {
+    console.error('NIV API Error:', error);
+    res.status(500).json({ error: 'Failed to fetch NIV verse' });
+  }
+});
+
+/**
+ * NLT Bible Verse Endpoint (Premium Translation)
+ * GET /api/bible/nlt
+ *
+ * Query Parameters:
+ * - reference (string) - Full reference (e.g., "John 3:16", "Philippians 4:6-7")
+ *
+ * Response: { "text": "verse text..." }
+ */
+router.get('/nlt', async (req, res) => {
+  const { reference } = req.query;
+
+  // 1. VALIDATE INPUT
+  if (!reference) {
+    return res.status(400).json({ error: 'Missing reference parameter' });
+  }
+
+  // Validate reference format
+  if (typeof reference !== 'string' || reference.length > 50 || reference.length === 0) {
+    return res.status(400).json({ error: 'Invalid reference length' });
+  }
+
+  // Basic pattern validation
+  if (!/^[\w\s]+\d+:\d+(-\d+)?$/.test(reference)) {
+    return res.status(400).json({
+      error: 'Invalid reference format. Use format like "John 3:16" or "Philippians 4:6-7"'
+    });
+  }
+
+  try {
+    // 2. GET API KEY FROM ENVIRONMENT
+    const nltApiKey = process.env.NLT_API_KEY;
+    if (!nltApiKey) {
+      console.error('NLT_API_KEY not configured');
+      return res.status(500).json({ error: 'Server configuration error' });
+    }
+
+    // 3. FORMAT REFERENCE FOR NLT API
+    // Convert "John 3:16" to "John.3.16"
+    const formattedRef = reference
+      .replace(/\s+/g, '.')
+      .replace(/:/g, '.');
+
+    // 4. FETCH FROM NLT API
+    const url = `https://api.nlt.to/api/passages?ref=${encodeURIComponent(formattedRef)}&version=NLT&key=${nltApiKey}`;
+
+    const response = await fetch(url);
+
+    if (!response.ok) {
+      throw new Error(`NLT API returned ${response.status}`);
+    }
+
+    // 5. PARSE HTML RESPONSE
+    const html = await response.text();
+    const dom = new JSDOM(html);
+    const doc = dom.window.document;
+
+    // Find verse content in <verse_export> tags
+    const verseExports = doc.querySelectorAll('verse_export');
+
+    if (verseExports.length === 0) {
+      return res.status(404).json({ error: 'Verse not found' });
+    }
+
+    // 6. EXTRACT AND CLEAN TEXT
+    let cleanedText = '';
+
+    verseExports.forEach((verseExport) => {
+      const clone = verseExport.cloneNode(true);
+
+      // Remove unwanted elements
+      clone.querySelectorAll('.vn').forEach(vn => vn.remove());              // Verse numbers
+      clone.querySelectorAll('.chapter-number').forEach(cn => cn.remove());  // Chapter numbers
+      clone.querySelectorAll('.subhead').forEach(sh => sh.remove());         // Subheadings
+      clone.querySelectorAll('h3, h4').forEach(h => h.remove());             // Headers
+      clone.querySelectorAll('.psa-title').forEach(pt => pt.remove());       // Psalm titles
+      clone.querySelectorAll('.tn').forEach(tn => tn.remove());              // Footnote text
+      clone.querySelectorAll('.a-tn').forEach(a => a.remove());              // Footnote markers
+
+      const text = clone.textContent?.trim() || '';
+      if (text) cleanedText += text + ' ';
+    });
+
+    // 7. FINAL CLEANUP
+    cleanedText = cleanedText
+      .replace(/\s+/g, ' ')    // Normalize whitespace
+      .replace(/[""]/g, '"')   // Normalize smart quotes
+      .replace(/['']/g, "'")   // Normalize smart apostrophes
+      .trim();
+
+    if (!cleanedText) {
+      return res.status(404).json({ error: 'No verse text found' });
+    }
+
+    // 8. RETURN PROCESSED TEXT
+    res.json({ text: cleanedText });
+
+  } catch (error) {
+    console.error('NLT API Error:', error);
+    res.status(500).json({ error: 'Failed to fetch NLT verse' });
+  }
+});
 
 module.exports = router;
